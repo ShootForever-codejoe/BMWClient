@@ -39,15 +39,14 @@ import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.kotlin.random
 import net.ccbluex.liquidbounce.utils.math.minus
 import net.minecraft.util.Hand
-import net.minecraft.util.hit.BlockHitResult
 import net.minecraft.util.hit.HitResult
 import net.minecraft.util.math.Direction
 import net.minecraft.util.math.Vec3d
 
 object PlacementManager : EventListener, MinecraftShortcuts {
 
-    var working = false
-        private set
+    val working: Boolean
+        get() = workingTicks > 0
     var requester: ClientModule? = null
         private set
     var request: PlacementRequest? = null
@@ -55,6 +54,7 @@ object PlacementManager : EventListener, MinecraftShortcuts {
     private var oldSlot = -1
     private var scaffold = false
     private var killAura = false
+    private var workingTicks = 0
 
     private fun reset() {
         if (oldSlot != -1) {
@@ -72,7 +72,7 @@ object PlacementManager : EventListener, MinecraftShortcuts {
         requester = null
         request = null
         oldSlot = -1
-        working = false
+        workingTicks = 0
     }
 
     abstract class PlacementRequest(
@@ -109,7 +109,7 @@ object PlacementManager : EventListener, MinecraftShortcuts {
     ) : PlacementRequest(pos, priority)
 
     fun place(requester: ClientModule, content: PlacementRequest): Boolean {
-        if (this.requester != null || working) {
+        if (this.requester != null || workingTicks > 0) {
             return false
         }
 
@@ -120,14 +120,21 @@ object PlacementManager : EventListener, MinecraftShortcuts {
 
     @Suppress("unused")
     private val tickHandler = tickHandler(priority = EventPriorityConvention.MODEL_STATE) {
-        if (requester == null || working) return@tickHandler
+        if (workingTicks > 0) {
+            workingTicks--
+            if (workingTicks == 0) {
+                reset()
+            }
+        }
+
+        if (requester == null || workingTicks > 0) return@tickHandler
 
         if (request == null) {
             reset()
             return@tickHandler
         }
 
-        working = true
+        workingTicks = 10
 
         scaffold = ModuleScaffold.enabled
         if (scaffold) ModuleScaffold.enabled = false
@@ -211,8 +218,7 @@ object PlacementManager : EventListener, MinecraftShortcuts {
 
                 val hitResult2 = raycast(RotationManager.serverRotation, player.blockInteractionRange)
                 if (hitResult2.type == HitResult.Type.BLOCK && hitResult2.side == Direction.UP) {
-                    val blockHitResult = mc.crosshairTarget as BlockHitResult
-                    interaction.interactBlock(player, hand, blockHitResult)
+                    interaction.interactBlock(player, hand, hitResult2)
                     interaction.interactItem(
                         player,
                         hand,
@@ -254,8 +260,7 @@ object PlacementManager : EventListener, MinecraftShortcuts {
 
                 val hitResult = raycast(RotationManager.serverRotation, player.blockInteractionRange)
                 if (hitResult.type == HitResult.Type.BLOCK && hitResult.side == Direction.UP) {
-                    val blockHitResult = mc.crosshairTarget as BlockHitResult
-                    interaction.interactBlock(player, hand, blockHitResult)
+                    interaction.interactBlock(player, hand, hitResult)
                 } else {
                     if (request.debug != null) {
                         notifyAsMessage(requester!!, request.debug)

@@ -151,10 +151,10 @@ enum class InventoryRequirements(
         NO_ROTATION -> RotationManager.rotationMatchesPreviousRotation()
         NO_SPRINTING -> !player.input.playerInput.sprint
         NO_SHIFT_CLICKING -> !player.input.playerInput.sneak
-        NO_USING_ITEM -> !player.usingItem && !GrimNoSlowFoodNoC0F.working
+        NO_USING_ITEM -> !player.isUsingItem && !GrimNoSlowFoodNoC0F.working
         NO_SCAFFOLD -> !ModuleScaffold.running
-        NO_ATTACK_REDUCE -> GrimVelocityAttackReduce.alinkTicks == -1 && GrimVelocityAttackReduce.attackQueue == 0
-        NO_PLACE_WATER -> !(PlacementManager.working && PlacementManager.request is PlacementManager.PlaceWaterRequest)
+        NO_ATTACK_REDUCE -> GrimVelocityAttackReduce.Alink.ticks == -1 && GrimVelocityAttackReduce.attackQueue == 0
+        NO_PLACE_WATER -> !PlacementManager.working
         OPEN_INVENTORY -> !(action?.requiresPlayerInventoryOpen() ?: true) || InventoryManager.isInventoryOpen
     }
 }

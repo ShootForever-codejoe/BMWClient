@@ -22,6 +22,7 @@ import net.ccbluex.fastutil.mapToArray
 import net.ccbluex.liquidbounce.bmw.isUsableItem
 import net.ccbluex.liquidbounce.config.types.nesting.Choice
 import net.ccbluex.liquidbounce.config.types.nesting.ChoiceConfigurable
+import net.ccbluex.liquidbounce.event.EventState
 import net.ccbluex.liquidbounce.event.events.*
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.Category
@@ -42,26 +43,23 @@ import net.ccbluex.liquidbounce.utils.math.toVec3
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.minecraft.network.packet.c2s.common.CommonPongC2SPacket
 import net.minecraft.network.packet.c2s.play.*
+import net.minecraft.network.packet.s2c.play.ExplosionS2CPacket
+import net.minecraft.network.packet.s2c.play.PlayerRespawnS2CPacket
 import net.minecraft.network.packet.s2c.play.PlayerPositionLookS2CPacket
 import net.minecraft.util.Hand
+import kotlin.jvm.optionals.getOrNull
 import kotlin.math.abs
 import kotlin.random.Random
 
-/**
- * Freeze module
- *
- * Allows you to freeze yourself without the server knowing.
- */
 object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = true) {
 
-    private val modes = choices("Mode", Stationary, arrayOf(Queue, Cancel, Stationary))
+    private val modes = choices("Mode", Stationary, arrayOf(Queue, Cancel, Stationary, ElytraPacket))
         .apply { tagBy(this) }
     private val disableOnFlag by boolean("DisableOnFlag", true)
     private val notification by boolean("Notification", false)
     private val balance by boolean("BalanceWarp", false)
-    private val bypassNegativeTimer by boolean("BypassNegativeTimer", true)
+    private val interactInEnd by boolean("InteractInEnd", true)
 
-    // todo: use global balance system
     private var missedOutTick = 0
     private var warpInProgress = false
 
@@ -74,7 +72,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
         if (balance) {
             warpInProgress = true
             while (missedOutTick > 0) {
-                // todo: does not run module tick if running at game tick layer
                 player.tick()
                 missedOutTick--
             }
@@ -84,7 +81,7 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
         missedOutTick = 0
         super.onDisabled()
 
-        if (bypassNegativeTimer) {
+        if (interactInEnd) {
             interact()
         }
     }
@@ -123,9 +120,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
         }
     }
 
-    /**
-     * Acts as timer = 0 replacement
-     */
     @Suppress("unused")
     private val moveHandler = handler<PlayerTickEvent> { event ->
         if (warpInProgress) return@handler
@@ -140,8 +134,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
             return@handler
         }
 
-        // Create a simulated player from the client player, as we cannot use the player simulation cache
-        // since we are going to modify the player's yaw and pitch
         val directionalInput = DirectionalInput(
             mc.options.forwardKey.isPressedOnAny,
             mc.options.backKey.isPressedOnAny,
@@ -158,11 +150,9 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
             )
         )
 
-        // Alter the simulated player's yaw and pitch to match the camera
         simulatedPlayer.yaw = event.camera.yaw
         simulatedPlayer.pitch = event.camera.pitch
 
-        // Create a cache for the simulated player
         val simulatedPlayerCache = SimulatedPlayerCache(simulatedPlayer)
         val cachedPositions = simulatedPlayerCache
             .getSnapshotsBetween(0 until this.missedOutTick)
@@ -192,9 +182,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
         }
     }
 
-    /**
-     * Queue network communication - acts as network lag
-     */
     object Queue : Choice("Queue") {
 
         override val parent: ChoiceConfigurable<Choice>
@@ -213,9 +200,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
 
     }
 
-    /**
-     * Cancel network communication
-     */
     object Cancel : Choice("Cancel") {
 
         private val origin by multiEnumChoice("Origin", TransferOrigin.OUTGOING)
@@ -232,13 +216,58 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
 
     }
 
-    /**
-     * Stationary freeze - only cancel movement but keeps network communication intact
-     */
+    object ElytraPacket : Choice("ElytraPacket") {
+
+        override val parent: ChoiceConfigurable<Choice>
+            get() = modes
+
+        @Suppress("unused")
+        private val networkMovementHandler = handler<PlayerNetworkMovementTickEvent> { event ->
+            if (event.state == EventState.PRE) {
+                network.sendPacket(
+                    ClientCommandC2SPacket(player, ClientCommandC2SPacket.Mode.START_FALL_FLYING)
+                )
+            }
+        }
+
+        @Suppress("unused")
+        private val packetHandler = handler<PacketEvent> { event ->
+            when (val packet = event.packet) {
+                is PlayerRespawnS2CPacket -> enabled = false
+                is ExplosionS2CPacket -> {
+                    if (packet.playerKnockback.getOrNull()?.let { knockback ->
+                            knockback.x != 0.0 || knockback.y != 0.0 || knockback.z != 0.0
+                        } == true
+                    ) {
+                        enabled = false
+                    }
+                }
+            }
+        }
+
+        override fun disable() {
+            if (mc.player == null) return
+
+            mc.options.sneakKey.isPressed = true
+            Thread({
+                try {
+                    Thread.sleep(100)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                mc.execute {
+                    if (mc.player != null) {
+                        mc.options.sneakKey.isPressed = false
+                    }
+                }
+            }, "Freeze-ElytraPacket-SneakReset").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
     object Stationary : Choice("Stationary") {
-        /**
-         * Bypasses Grim's BadPacketsR and Matrix7 Timer Check
-         */
         private val cancelC0B by boolean("CancelC0B", false)
         private val yawOffset = FloatOffsetGenerator()
         private val pitchOffset = FloatOffsetGenerator()
@@ -246,9 +275,6 @@ object ModuleFreeze : ClientModule("Freeze", Category.MOVEMENT, disableOnQuit = 
         override val parent: ChoiceConfigurable<Choice>
             get() = modes
 
-        /**
-         * Bypasses Grim's duplicate rotation check
-         */
         private class FloatOffsetGenerator : FloatIterator() {
             private var prev = 0f
             override fun hasNext() = true

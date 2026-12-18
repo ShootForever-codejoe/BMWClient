@@ -27,7 +27,6 @@ import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.client.gui.screen.ingame.HandledScreen
 import net.minecraft.item.ItemStack
-import net.minecraft.network.packet.c2s.play.ClientCommandC2SPacket
 import net.minecraft.network.packet.c2s.play.CloseHandledScreenC2SPacket
 import net.minecraft.screen.slot.SlotActionType
 
@@ -126,12 +125,8 @@ sealed interface InventoryAction {
                 return false
             }
 
-            if (DisablerSilentInventory.running && mc.currentScreen == null) {
-                if (DisablerSilentInventory.shouldSpoofSprint) {
-                    if (DisablerSilentInventory.updated == 0) return false
-                } else {
-                    if (player.lastSprinting) return false
-                }
+            if (DisablerSilentInventory.running && mc.currentScreen == null && player.lastSprinting) {
+                return false
             }
 
             // Screen is null, which means we are targeting the player inventory
@@ -147,52 +142,14 @@ sealed interface InventoryAction {
         }
 
         private fun clickSlot(syncId: Int, action: () -> Unit) {
-            if (mc.currentScreen != null || !DisablerSilentInventory.running) {
-                action()
-                return
-            }
-
-            val shouldStopSprint = player.lastSprinting && DisablerSilentInventory.shouldSpoofSprint
-
-            if (shouldStopSprint) {
-                network.sendPacket(
-                    ClientCommandC2SPacket(
-                        player,
-                        ClientCommandC2SPacket.Mode.STOP_SPRINTING
-                    )
-                )
-            }
-
             action()
 
-            if (shouldStopSprint) {
-                network.sendPacket(
-                    ClientCommandC2SPacket(
-                        player,
-                        ClientCommandC2SPacket.Mode.START_SPRINTING
-                    )
-                )
-            }
-
-            if (shouldStopSprint) {
-                network.sendPacket(
-                    ClientCommandC2SPacket(
-                        player,
-                        ClientCommandC2SPacket.Mode.STOP_SPRINTING
-                    )
-                )
-            }
+            if (mc.currentScreen != null
+                || !DisablerSilentInventory.running
+                || !DisablerSilentInventory.bypassACA
+            ) return
 
             network.sendPacket(CloseHandledScreenC2SPacket(syncId))
-
-            if (shouldStopSprint) {
-                network.sendPacket(
-                    ClientCommandC2SPacket(
-                        player,
-                        ClientCommandC2SPacket.Mode.START_SPRINTING
-                    )
-                )
-            }
         }
 
         override fun performAction(): Boolean {

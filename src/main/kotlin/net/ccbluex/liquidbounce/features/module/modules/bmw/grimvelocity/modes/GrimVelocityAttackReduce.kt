@@ -35,6 +35,7 @@ import net.ccbluex.liquidbounce.features.module.modules.bmw.grimvelocity.GrimVel
 import net.ccbluex.liquidbounce.features.module.modules.bmw.grimvelocity.ModuleGrimVelocity
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -82,38 +83,57 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
 
     private val attackMode by enumChoice("AttackMode", AttackMode.PER_TICK)
     private val attackTargetRange by float("AttackTargetRange", 3f, 0f..6f)
-    private val alinkInAir by boolean("AlinkInAir", true)
-    private val alinkTargetRange by floatRange("AlinkTargetRange", 2f..6f, 0f..20f)
-    private val alinkMaxDelay by int("AlinkMaxDelay", 30, 0..200, "ticks")
 
-    private val autoRotate = tree(object : ToggleableConfigurable(
-        this, "AutoRotate", true
+    object Alink : ToggleableConfigurable(
+        this, "Alink", true
     ) {
-        val rotationTime by int("RotationTime", 2, 0..20, "ticks")
-        val angleSmooth = choices(GrimVelocityAttackReduce, "AngleSmooth", 0) {
-            val linearAngleSmooth = LinearAngleSmooth(it)
-            val interpolationAngleSmooth = InterpolationAngleSmooth(it)
+        val inAir by boolean("AlinkInAir", true)
+        val targetRange by floatRange("AlinkTargetRange", 2.5f..4f, 0f..20f)
+        val maxDelay by int("AlinkMaxDelay", 3, 0..200, "ticks")
 
-            @Suppress("DEPRECATION")
-            listOfNotNull(
-                linearAngleSmooth,
-                SigmoidAngleSmooth(it),
-                interpolationAngleSmooth,
-                AccelerationAngleSmooth(it),
-                MinaraiAngleSmooth(it, interpolationAngleSmooth)
-            ).toTypedArray()
+        object AutoRotate : ToggleableConfigurable(
+            this, "AutoRotate", true
+        ) {
+            val rotationTime by int("RotationTime", 2, 0..20, "ticks")
+            val angleSmooth = choices(GrimVelocityAttackReduce, "AngleSmooth", 0) {
+                val linearAngleSmooth = LinearAngleSmooth(it)
+                val interpolationAngleSmooth = InterpolationAngleSmooth(it)
+
+                @Suppress("DEPRECATION")
+                listOfNotNull(
+                    linearAngleSmooth,
+                    SigmoidAngleSmooth(it),
+                    interpolationAngleSmooth,
+                    AccelerationAngleSmooth(it),
+                    MinaraiAngleSmooth(it, interpolationAngleSmooth)
+                ).toTypedArray()
+            }
+            val notDuringKillAura by boolean("NotDuringKillAura", false)
+
+            val canRotate: Boolean
+                get() = enabled
+                    && (!notDuringKillAura
+                    || !ModuleKillAura.running
+                    || ModuleKillAura.targetTracker.target == null)
         }
-        val notDuringKillAura by boolean("NotDuringKillAura", false)
 
-        val canRotate: Boolean
-            get() = enabled
-                && (!notDuringKillAura
-                || !ModuleKillAura.running
-                || ModuleKillAura.targetTracker.target == null)
-    })
+        init {
+            tree(AutoRotate)
+        }
+
+        var ticks = -1
+        var target: Entity? = null
+        var targetPos: TrackedPosition? = null
+
+        override fun onDisabled() {
+            EventManager.callEvent(AlinkUpdateEvent(
+                0, maxDelay, false
+            ))
+        }
+    }
 
     private val jumpReset = tree(object : ToggleableConfigurable(
-        GrimVelocityAttackReduce, "JumpReset", true
+        GrimVelocityAttackReduce, "JumpReset", false
     ) {
         val onlyPressJumpKey by boolean("OnlyPressJumpKey", true)
         val chance by int("Chance", 100, 1..100, "%")
@@ -128,21 +148,21 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
         )
     )
 
+    init {
+        tree(Alink)
+    }
+
     private var target: Entity? = null
-    private var renderTarget: Entity? = null
-    private var renderTargetPos: TrackedPosition? = null
     var attackQueue = 0
         private set
     private var receiveDamage = false
-    var alinkTicks = -1
-        private set
     private var releaseReason: String? = null
     private var velocity = 0.0
     private var jumpResetStep = JumpResetStep.NONE
     private val packets = Queues.newConcurrentLinkedQueue<Packet<*>>()
 
     override val shouldStopBacktrack: Boolean
-        get() = alinkTicks >= 0 || attackQueue > 0
+        get() = Alink.ticks >= 0 || attackQueue > 0
 
     private val isInAir: Boolean
         get() = !player.isOnGround && !player.isInFluid && !player.isInsideWall
@@ -157,19 +177,27 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
     override fun disable() {
         reset()
         jumpResetStep = JumpResetStep.NONE
-        EventManager.callEvent(AlinkUpdateEvent(0, alinkMaxDelay, false))
+        EventManager.callEvent(
+            AlinkUpdateEvent(
+                0, Alink.maxDelay, false
+            )
+        )
     }
 
     private fun reset() {
         target = null
-        renderTarget = null
-        renderTargetPos = null
         attackQueue = 0
         receiveDamage = false
-        alinkTicks = -1
         releaseReason = null
         velocity = 0.0
         packets.clear()
+        Alink.target = null
+        Alink.targetPos = null
+        Alink.ticks = -1
+    }
+
+    private fun log(content: String) {
+        if (debug) notifyAsMessage(ModuleGrimVelocity, content)
     }
 
     private fun rotate(target: Entity, targetPos: Vec3d) {
@@ -186,8 +214,8 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
         RotationManager.setRotationTarget(
             plan = RotationTarget(
                 rotation = rotation,
-                processors = listOf(autoRotate.angleSmooth.activeChoice),
-                ticksUntilReset = autoRotate.rotationTime,
+                processors = listOf(Alink.AutoRotate.angleSmooth.activeChoice),
+                ticksUntilReset = Alink.AutoRotate.rotationTime,
                 resetThreshold = 2f,
                 considerInventory = false,
                 movementCorrection = MovementCorrection.STRICT
@@ -202,47 +230,51 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             ?.takeIf {
                 !it.isRemoved
                     && it.shouldBeAttacked()
-                    && it.boxedDistanceTo(player) <= alinkTargetRange.start
+                    && it.boxedDistanceTo(player) <= if (Alink.enabled) {
+                        Alink.targetRange.start
+                    } else {
+                        attackTargetRange
+                    }
             }
 
-        if (alinkTicks == -1) renderTarget = target
+        if (Alink.ticks == -1) Alink.target = target
 
-        if (target != null) return
+        if (target != null || !Alink.enabled) return
 
         var targetAround = world.entities.filter { entity ->
             entity is LivingEntity
                 && entity != player
                 && !entity.isRemoved
                 && entity.shouldBeAttacked()
-                && entity.boxedDistanceTo(player) <= alinkTargetRange.endInclusive
-                && entity.id != renderTarget?.id
+                && entity.boxedDistanceTo(player) <= Alink.targetRange.endInclusive
+                && entity.id != Alink.target?.id
         }.minByOrNull { entity -> entity.distanceTo(player) }
 
         var targetPos = targetAround?.pos
 
-        if (renderTarget != null
-            && renderTargetPos != null
+        if (Alink.target != null
+            && Alink.targetPos != null
             && (targetPos == null
-                || renderTarget!!.getBoundingBoxAt(renderTargetPos!!.pos).squaredBoxedDistanceTo(player.eyePos)
+                || Alink.target!!.getBoundingBoxAt(Alink.targetPos!!.pos).squaredBoxedDistanceTo(player.eyePos)
                 <= targetAround!!.getBoundingBoxAt(targetPos).squaredBoxedDistanceTo(player.eyePos))
         ) {
-            targetPos = renderTargetPos!!.pos
-            targetAround = renderTarget
+            targetPos = Alink.targetPos!!.pos
+            targetAround = Alink.target
         }
 
         if (targetAround == null || targetPos == null) return
 
         if (targetAround.getBoundingBoxAt(targetPos)
-                .squaredBoxedDistanceTo(player.eyePos) <= alinkTargetRange.start.sq()
-            && autoRotate.canRotate
+                .squaredBoxedDistanceTo(player.eyePos) <= Alink.targetRange.start.sq()
+            && Alink.AutoRotate.canRotate
         ) {
             rotate(targetAround, targetPos)
-            if (alinkTicks >= 0) {
+            if (Alink.ticks >= 0) {
                 target = targetAround
             }
         }
 
-        if (alinkTicks == -1) renderTarget = targetAround
+        if (Alink.ticks == -1) Alink.target = targetAround
     }
 
     private fun getCurrentAttackCount(): Int {
@@ -252,16 +284,11 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             return if (velocity < 1000.0) 0 else 5
         }
 
-        return if (velocity < 1000.0) {
-            0
-        } else if (velocity in 1000.0..<2000.0) {
-            3
-        } else if (velocity in 2000.0..<10000.0) {
-            4
-        } else if (velocity >= 10000.0) {
-            5
-        } else {
-            0
+        return when {
+            velocity < 1000.0 -> 0
+            velocity < 2000.0 -> 3
+            velocity < 10000.0 -> 4
+            else -> 5
         }
     }
 
@@ -269,7 +296,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
     private val packetEventHandler = handler<PacketEvent> { event ->
         val packet = event.packet
 
-        if (alinkTicks >= 0) {
+        if (Alink.ticks >= 0) {
             when (packet) {
                 is DisconnectS2CPacket,
                 is PlayerRespawnS2CPacket,
@@ -284,8 +311,8 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
                 is EntityS2CPacket -> {
                     event.cancelEvent()
                     packets.add(packet)
-                    if (renderTargetPos != null && packet.getEntity(world) == renderTarget) {
-                        renderTargetPos!!.pos = renderTargetPos!!.withDelta(
+                    if (Alink.targetPos != null && packet.getEntity(world) == Alink.target) {
+                        Alink.targetPos!!.pos =Alink. targetPos!!.withDelta(
                             packet.deltaX.toLong(),
                             packet.deltaY.toLong(),
                             packet.deltaZ.toLong()
@@ -296,16 +323,16 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
                 is EntityPositionS2CPacket -> {
                     event.cancelEvent()
                     packets.add(packet)
-                    if (renderTargetPos != null && packet.entityId == renderTarget?.id) {
-                        renderTargetPos!!.pos = packet.change.position.copy()
+                    if (Alink.targetPos != null && packet.entityId == Alink.target?.id) {
+                        Alink.targetPos!!.pos = packet.change.position.copy()
                     }
                 }
 
                 is EntityPositionSyncS2CPacket -> {
                     event.cancelEvent()
                     packets.add(packet)
-                    if (renderTargetPos != null && packet.id == renderTarget?.id) {
-                        renderTargetPos!!.pos = packet.values.position()
+                    if (Alink.targetPos != null && packet.id == Alink.target?.id) {
+                        Alink.targetPos!!.pos = packet.values.position()
                     }
                 }
 
@@ -329,6 +356,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             receiveDamage = false
 
             if (ModuleFreeze.running
+                || ModuleScaffold.running
                 || !(!requireKillAura || ModuleKillAura.running)
                 || GrimNoSlowFoodNoC0F.working
                 || PlacementManager.working
@@ -344,42 +372,45 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             if (currentAttackCount == 0) return@handler
 
             findTarget()
-            if (renderTarget == null && !(alinkInAir && isInAir)) return@handler
+            if (Alink.enabled && Alink.target == null && !(Alink.inAir && isInAir)) return@handler
 
-            if (target == null || !player.isSprinting || (alinkInAir && isInAir)) {
-                if (debug) {
-                    if (!player.isSprinting) {
-                        notifyAsMessage(ModuleGrimVelocity, "Alink... (not sprinting)")
-                    } else {
-                        notifyAsMessage(ModuleGrimVelocity, "Alink...")
-                    }
+            if (!player.isSprinting
+                || (Alink.enabled && (target == null || (Alink.inAir && isInAir)))
+            ) {
+                if (!player.isSprinting) {
+                    log("Alink... (not sprinting)")
+                } else {
+                    log("Alink...")
                 }
-                if (renderTarget != null) {
-                    renderTargetPos = TrackedPosition().apply { pos = renderTarget!!.pos }
+                if (Alink.target != null) {
+                    Alink.targetPos = TrackedPosition().apply { pos = Alink.target!!.pos }
                 }
-                alinkTicks = alinkMaxDelay
+                Alink.ticks = Alink.maxDelay
                 event.cancelEvent()
                 packets.add(packet)
-            } else if (target != null) {
-                attackQueue = currentAttackCount
-                if (debug) notifyAsMessage(ModuleGrimVelocity, "Attack count: $attackQueue")
+            } else {
+                val shouldJump = (1..100).random() <= jumpReset.chance
+                if (shouldJump && !jumpReset.onlyPressJumpKey) {
+                    jumpResetStep = JumpResetStep.JUMP
+                }
+
+                if (target != null) {
+                    attackQueue = currentAttackCount
+                    log("Attack count: $attackQueue")
+                }
             }
         }
     }
 
     @Suppress("unused")
     private val tickHandler = tickHandler {
-        if (alinkTicks > 0) alinkTicks--
+        if (Alink.ticks > 0) Alink.ticks--
 
         EventManager.callEvent(
             AlinkUpdateEvent(
-                if (alinkTicks == -1) {
-                    0
-                } else {
-                    alinkMaxDelay - alinkTicks
-                },
-                alinkMaxDelay,
-                true
+                if (Alink.ticks == -1) 0 else (Alink.maxDelay - Alink.ticks),
+                Alink.maxDelay,
+                Alink.enabled
             )
         )
 
@@ -392,9 +423,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             when (attackMode) {
                 AttackMode.ONE_TIME -> {
                     if (!player.isSprinting) {
-                        if (debug) {
-                            notifyAsMessage(ModuleGrimVelocity, "Not sprinting")
-                        }
+                        log("Not sprinting")
                         reset()
                         return@tickHandler
                     }
@@ -417,9 +446,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
 
                 AttackMode.PER_TICK -> {
                     if (target!!.boxedDistanceTo(player) > attackTargetRange) {
-                        if (debug) {
-                            notifyAsMessage(ModuleGrimVelocity, "Unable to attack")
-                        }
+                        log("Unable to attack")
                         attackQueue--
                         if (attackQueue == 0) {
                             reset()
@@ -428,9 +455,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
                     }
 
                     if (!player.isSprinting) {
-                        if (debug) {
-                            notifyAsMessage(ModuleGrimVelocity, "Not sprinting")
-                        }
+                        log("Not sprinting")
                         attackQueue--
                         if (attackQueue == 0) {
                             reset()
@@ -438,7 +463,7 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
                         return@tickHandler
                     }
 
-                    if (autoRotate.canRotate) {
+                    if (Alink.AutoRotate.canRotate) {
                         rotate(target!!, target!!.pos)
                     }
 
@@ -468,19 +493,21 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
                 true
             }
 
-            if (debug) {
-                if (releaseReason!!.isEmpty()) {
-                    notifyAsMessage(ModuleGrimVelocity, "Finish alink")
-                    notifyAsMessage(ModuleGrimVelocity, "Attack count: $attackQueue")
-                } else {
-                    notifyAsMessage(ModuleGrimVelocity, "Finish alink ($releaseReason)")
-                    reset()
-                }
+            if (releaseReason!!.isEmpty()) {
+                log("Finish alink")
+            } else {
+                log("Finish alink ($releaseReason)")
             }
 
-            alinkTicks = -1
-            renderTarget = null
-            renderTargetPos = null
+            if (attackQueue == 0) {
+                reset()
+            } else {
+                log("Attack count: $attackQueue")
+            }
+
+            Alink.ticks = -1
+            Alink.target = null
+            Alink.targetPos = null
             releaseReason = null
 
             if (jumpResetStep == JumpResetStep.SHOULD_JUMP) {
@@ -506,35 +533,41 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             )
         }
 
-        if (alinkTicks >= 0 && releaseReason == null) {
+        if (Alink.ticks >= 0 && releaseReason == null) {
             findTarget()
+            var attack = false
 
-            if (alinkTicks == 0) {
+            if (Alink.ticks == 0) {
                 releaseReason = "max delay"
+                if (target != null) {
+                    attack = true
+                }
+
             } else if (player.abilities.flying) {
                 releaseReason = "spectator"
-            } else if (renderTarget !in world.entities && !isInAir) {
+
+            } else if (Alink.target !in world.entities && !isInAir) {
                 releaseReason = "no target"
-            } else if (renderTargetPos != null
-                && player.pos.distanceTo(renderTargetPos!!.pos) > alinkTargetRange.endInclusive
+
+            } else if (Alink.targetPos != null
+                && player.pos.distanceTo(Alink.targetPos!!.pos) > Alink.targetRange.endInclusive
                 && !isInAir
             ) {
                 releaseReason = "out of range"
-            } else if (target != null && (!alinkInAir || !isInAir)) {
-                attackQueue = getCurrentAttackCount()
+
+            } else if (target != null && (!Alink.inAir || !isInAir)) {
                 releaseReason = ""
+                attack = true
+            }
+
+            if (attack) {
+                attackQueue = getCurrentAttackCount()
                 event.directionalInput = DirectionalInput(
                     forwards = true,
                     backwards = false,
                     left = false,
                     right = false
                 )
-            }
-
-            if (releaseReason != null && releaseReason!!.isNotEmpty()) {
-                if (player.isOnGround && player.isSprinting) {
-                    player.isSprinting = false
-                }
             }
         }
 
@@ -566,9 +599,9 @@ object GrimVelocityAttackReduce : GrimVelocityMode("AttackReduce") {
             get() = renderTargetMode
 
         protected fun getEntityPosition(): Pair<Entity, Vec3d>? {
-            if (alinkTicks == -1) return null
-            val entity = renderTarget ?: return null
-            val pos = renderTargetPos?.pos ?: return null
+            if (Alink.ticks == -1) return null
+            val entity = Alink.target ?: return null
+            val pos = Alink.targetPos?.pos ?: return null
             return entity to pos
         }
     }

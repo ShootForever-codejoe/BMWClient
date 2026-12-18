@@ -168,8 +168,9 @@ internal class GrimNoSlowFoodNoC0F(
     @Suppress("unused")
     private val playerUseMultiplierHandler = handler<PlayerUseMultiplier> { event ->
         if (player.activeItem.useAction !in useActions
+            || player.activeHand == null
             || player.itemUseTimeLeft <= 0
-            || GrimVelocityAttackReduce.alinkTicks > 0
+            || GrimVelocityAttackReduce.Alink.ticks > 0
         ) {
             return@handler
         }
